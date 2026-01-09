@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 import logging
+import time
 from ..common import RequestType, TransportType, KlippyState
 
 # Annotation imports
@@ -14,6 +15,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 if TYPE_CHECKING:
     from .klippy_connection import KlippyConnection
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
     from .klippy_apis import KlippyAPI as APIComp
     from .file_manager.file_manager import FileManager
     from .job_queue import JobQueue
+    from .data_store import DataStore
 
 OCTO_VERSION = '1.5.0'
 
@@ -56,6 +59,8 @@ class OctoPrintCompat:
 
         # Local variables
         self.klippy_apis: APIComp = self.server.lookup_component('klippy_apis')
+        self.data_store: Optional[DataStore] = \
+            self.server.lookup_component('data_store', None)
         self.heaters: Dict[str, Dict[str, Any]] = {}
         self.last_print_stats: Dict[str, Any] = {}
 
@@ -108,7 +113,34 @@ class OctoPrintCompat:
             '/api/printer/command', RequestType.POST, self._post_command,
             transports=TransportType.HTTP, wrap_result=False
         )
-        # TODO: head/tool/bed/chamber specific read/issue
+        self.server.register_endpoint(
+            '/api/printer/printhead', RequestType.POST, self._post_printhead,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/printer/tool', RequestType.GET, self._get_tool,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/printer/tool', RequestType.POST, self._post_tool,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/printer/bed', RequestType.GET, self._get_bed,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/printer/bed', RequestType.POST, self._post_bed,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/printer/chamber', RequestType.GET, self._get_chamber,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/printer/chamber', RequestType.POST, self._post_chamber,
+            transports=TransportType.HTTP, wrap_result=False
+        )
 
         # Printer profiles
         self.server.register_endpoint(
@@ -170,21 +202,108 @@ class OctoPrintCompat:
     def printer_temps(self) -> Dict[str, Any]:
         temps: Dict[str, Any] = {}
         for heater, data in self.heaters.items():
-            name = 'bed'
+            name = None
             if heater.startswith('extruder'):
                 try:
                     tool_no = int(heater[8:])
                 except ValueError:
                     tool_no = 0
                 name = f'tool{tool_no}'
-            elif heater != "heater_bed":
-                continue
-            temps[name] = {
-                'actual': round(data.get('temperature', 0.), 2),
-                'offset': 0,
-                'target': data.get('target', 0.),
-            }
+            elif heater == "heater_bed":
+                name = "bed"
+            elif heater == "chamber" or heater == "heater_generic chamber":
+                name = "chamber"
+
+            if name is not None:
+                temps[name] = {
+                    'actual': round(data.get('temperature', 0.), 2),
+                    'offset': 0,
+                    'target': data.get('target', 0.),
+                }
         return temps
+
+    def _get_temperature_history(self,
+                                 keys: List[str],
+                                 limit: Optional[int] = None
+                                 ) -> List[Dict[str, Any]]:
+        if self.data_store is None:
+            return []
+
+        # Pull data from DataStore
+        # DataStore structure: store[sensor_name][field] = deque([...])
+        # We need to reconstruct time series.
+        # DataStore updates every 1s.
+
+        # Map keys (tool0, bed, etc.) back to sensor names
+        reverse_map = {}
+        for heater, data in self.heaters.items():
+            name = None
+            if heater.startswith('extruder'):
+                try:
+                    tool_no = int(heater[8:])
+                except ValueError:
+                    tool_no = 0
+                name = f'tool{tool_no}'
+            elif heater == "heater_bed":
+                name = "bed"
+            elif heater == "chamber" or heater == "heater_generic chamber":
+                name = "chamber"
+
+            if name and name in keys:
+                reverse_map[name] = heater
+
+        # Find the shortest length of history available among requested keys
+        # to align them.
+        ds = self.data_store.temperature_store
+        min_len = 0
+        first = True
+
+        valid_sensors = []
+        for name, heater in reverse_map.items():
+            if heater in ds:
+                valid_sensors.append((name, heater))
+                l = len(ds[heater].get('temperature', []))
+                if first:
+                    min_len = l
+                    first = False
+                else:
+                    min_len = min(min_len, l)
+
+        if not valid_sensors:
+            return []
+
+        if limit is not None:
+            min_len = min(min_len, limit)
+
+        history = []
+        current_time = int(time.time())
+
+        # Build history working backwards
+        # DataStore is a deque, so index -1 is latest.
+
+        for i in range(min_len):
+            idx = -1 - i
+            # Estimate timestamp: current_time - i (assuming 1s interval)
+            ts = current_time - i
+
+            entry = {'time': ts}
+            for name, heater in valid_sensors:
+                s_data = ds[heater]
+                # Safely get value
+                try:
+                    actual = s_data['temperature'][idx]
+                    target = s_data['target'][idx]
+                except IndexError:
+                    actual = 0.0
+                    target = 0.0
+
+                entry[name] = {
+                    'actual': actual if actual is not None else 0.0,
+                    'target': target if target is not None else 0.0
+                }
+            history.append(entry)
+
+        return history
 
     async def _get_version(self,
                            web_request: WebRequest
@@ -291,8 +410,23 @@ class OctoPrintCompat:
         Get Printer status
         """
         state = self.printer_state()
+        history_req = web_request.get_boolean("history", False)
+        temps = self.printer_temps()
+
+        if history_req:
+            limit = web_request.get_int("limit", None)
+            exclude = web_request.get_list("exclude", [])
+            # Keys to fetch: all available in temps, filtering out excluded
+            # OctoPrint exclude param: "temperature,sd,state"
+            # If temperature is excluded, we shouldn't even be here for history?
+            # But the history is part of temperature object.
+
+            # For simplicity, we fetch history for all known tools/bed/chamber
+            keys = list(temps.keys())
+            temps['history'] = self._get_temperature_history(keys, limit)
+
         return {
-            'temperature': self.printer_temps(),
+            'temperature': temps,
             'state': {
                 'text': state,
                 'flags': {
@@ -324,6 +458,189 @@ class OctoPrintCompat:
                 logging.exception(msg)
 
         return {}
+
+    async def _post_printhead(self, web_request: WebRequest) -> None:
+        command = web_request.get_str('command')
+        gcodes = []
+        if command == "jog":
+            x = web_request.get_float('x', None)
+            y = web_request.get_float('y', None)
+            z = web_request.get_float('z', None)
+            absolute = web_request.get_boolean('absolute', False)
+            speed = web_request.get_int('speed', None) # mm/min
+
+            move_cmd = []
+            if x is not None: move_cmd.append(f"X{x}")
+            if y is not None: move_cmd.append(f"Y{y}")
+            if z is not None: move_cmd.append(f"Z{z}")
+            if speed is not None: move_cmd.append(f"F{speed}")
+
+            if move_cmd:
+                gcodes.append("SAVE_GCODE_STATE NAME=OCTO_JOG_STATE")
+                gcodes.append("G90" if absolute else "G91")
+                gcodes.append(f"G1 {' '.join(move_cmd)}")
+                gcodes.append("RESTORE_GCODE_STATE NAME=OCTO_JOG_STATE")
+
+        elif command == "home":
+            axes = web_request.get_list('axes', [])
+            # If axes is empty or invalid, G28 homes all.
+            # OctoPrint usually sends ["x", "y"]
+            axis_str = ""
+            if axes:
+                valid_axes = [a.upper() for a in axes if a.lower() in "xyz"]
+                axis_str = " " + " ".join(valid_axes)
+            gcodes.append(f"G28{axis_str}")
+
+        elif command == "feedrate":
+            factor = web_request.get_float('factor')
+            # Factor can be 50-200 (int) or 0.5-2.0 (float).
+            # M220 expects percentage.
+            if factor < 3.0: # assume float representation
+                factor = factor * 100
+            gcodes.append(f"M220 S{int(factor)}")
+
+        else:
+            raise self.server.error(f"Unsupported command: {command}", 400)
+
+        if gcodes:
+            await self.klippy_apis.run_gcode("\n".join(gcodes))
+
+    async def _get_tool(self, web_request: WebRequest) -> Dict[str, Any]:
+        temps = self.printer_temps()
+        # Filter only tools
+        tool_temps = {k: v for k, v in temps.items() if k.startswith("tool")}
+
+        history_req = web_request.get_boolean("history", False)
+        if history_req:
+            limit = web_request.get_int("limit", None)
+            keys = list(tool_temps.keys())
+            tool_temps['history'] = self._get_temperature_history(keys, limit)
+
+        return tool_temps
+
+    async def _post_tool(self, web_request: WebRequest) -> None:
+        command = web_request.get_str('command')
+        gcodes = []
+
+        if command == "target":
+            targets = web_request.get_dict("targets")
+            for tool, temp in targets.items():
+                if tool.startswith("tool"):
+                    try:
+                        idx = int(tool[4:])
+                    except ValueError:
+                        idx = 0
+                    gcodes.append(f"M104 T{idx} S{temp}")
+
+        elif command == "select":
+            tool = web_request.get_str("tool")
+            if tool.startswith("tool"):
+                try:
+                    idx = int(tool[4:])
+                except ValueError:
+                    idx = 0
+                gcodes.append(f"T{idx}")
+
+        elif command == "extrude":
+            amount = web_request.get_float("amount")
+            speed = web_request.get_int("speed", None) # mm/min
+
+            # Use M83 for relative extrusion safety
+            gcodes.append("SAVE_GCODE_STATE NAME=OCTO_EXTRUDE_STATE")
+            gcodes.append("M83")
+            cmd = f"G1 E{amount}"
+            if speed:
+                cmd += f" F{speed}"
+            gcodes.append(cmd)
+            gcodes.append("RESTORE_GCODE_STATE NAME=OCTO_EXTRUDE_STATE")
+
+        elif command == "flowrate":
+            factor = web_request.get_float("factor")
+            if factor < 3.0:
+                factor = factor * 100
+            gcodes.append(f"M221 S{int(factor)}")
+
+        elif command == "offset":
+            # Not supported via standard GCode easily without affecting persistent storage or using macros
+            pass
+
+        else:
+            raise self.server.error(f"Unsupported command: {command}", 400)
+
+        if gcodes:
+            await self.klippy_apis.run_gcode("\n".join(gcodes))
+
+    async def _get_bed(self, web_request: WebRequest) -> Dict[str, Any]:
+        temps = self.printer_temps()
+        if 'bed' not in temps:
+             # OctoPrint returns 409 if no bed, but we return 200 with empty?
+             # OctoPrint documentation says 409 Conflict if no bed.
+             # Moonraker usually raises error for Conflict.
+             raise self.server.error("No heated bed", 409)
+
+        bed_temps = {'bed': temps['bed']}
+
+        history_req = web_request.get_boolean("history", False)
+        if history_req:
+            limit = web_request.get_int("limit", None)
+            bed_temps['history'] = self._get_temperature_history(['bed'], limit)
+
+        return bed_temps
+
+    async def _post_bed(self, web_request: WebRequest) -> None:
+        command = web_request.get_str('command')
+        gcodes = []
+
+        # Check if bed exists
+        if 'heater_bed' not in self.heaters:
+             raise self.server.error("No heated bed", 409)
+
+        if command == "target":
+            target = web_request.get_float("target")
+            gcodes.append(f"M140 S{target}")
+
+        elif command == "offset":
+            pass
+
+        else:
+             raise self.server.error(f"Unsupported command: {command}", 400)
+
+        if gcodes:
+            await self.klippy_apis.run_gcode("\n".join(gcodes))
+
+    async def _get_chamber(self, web_request: WebRequest) -> Dict[str, Any]:
+        temps = self.printer_temps()
+        if 'chamber' not in temps:
+             raise self.server.error("No heated chamber", 409)
+
+        chamber_temps = {'chamber': temps['chamber']}
+
+        history_req = web_request.get_boolean("history", False)
+        if history_req:
+            limit = web_request.get_int("limit", None)
+            chamber_temps['history'] = self._get_temperature_history(['chamber'], limit)
+
+        return chamber_temps
+
+    async def _post_chamber(self, web_request: WebRequest) -> None:
+        command = web_request.get_str('command')
+        gcodes = []
+
+        if 'chamber' not in self.heaters and 'heater_generic chamber' not in self.heaters:
+             raise self.server.error("No heated chamber", 409)
+
+        if command == "target":
+            target = web_request.get_float("target")
+            gcodes.append(f"M141 S{target}")
+
+        elif command == "offset":
+            pass
+
+        else:
+             raise self.server.error(f"Unsupported command: {command}", 400)
+
+        if gcodes:
+            await self.klippy_apis.run_gcode("\n".join(gcodes))
 
     async def _get_printerprofiles(self,
                                    web_request: WebRequest
