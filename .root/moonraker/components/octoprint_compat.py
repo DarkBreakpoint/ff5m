@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 import logging
+import os
+import pathlib
 from ..common import RequestType, TransportType, KlippyState
 
 # Annotation imports
@@ -91,7 +93,23 @@ class OctoPrintCompat:
 
         # File operations
         # Note that file upload is handled in file_manager.py
-        # TODO: List/info/select/delete files
+        self.server.register_endpoint(
+            '/api/files', RequestType.GET, self._get_files,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/files/local', RequestType.GET, self._get_files,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/files/local/(?P<relative_path>.+)', RequestType.GET,
+            self._get_file_details, transports=TransportType.HTTP,
+            wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/files/local/(?P<relative_path>.+)', RequestType.DELETE,
+            self._delete_file, transports=TransportType.HTTP, wrap_result=False
+        )
 
         # Job operations
         self.server.register_endpoint(
@@ -121,6 +139,10 @@ class OctoPrintCompat:
             "/api/files/local", location_prefix="api/files/moonraker")
         self.server.register_endpoint(
             "/api/files/moonraker/(?P<relative_path>.+)", RequestType.POST,
+            self._select_file, transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/files/local/(?P<relative_path>.+)', RequestType.POST,
             self._select_file, transports=TransportType.HTTP, wrap_result=False
         )
 
@@ -369,7 +391,14 @@ class OctoPrintCompat:
                            ) -> None:
         command: str = web_request.get_str('command')
         rel_path: str = web_request.get_str('relative_path')
-        root, filename = rel_path.strip("/").split("/", 1)
+        if "moonraker" in web_request.get_endpoint():
+            # Handle legacy moonraker specific endpoint
+            root, filename = rel_path.strip("/").split("/", 1)
+        else:
+            # Handle standard OctoPrint endpoint
+            root = "gcodes"
+            filename = rel_path.strip("/")
+
         fmgr: FileManager = self.server.lookup_component('file_manager')
         if command == "select":
             start_print: bool = web_request.get_boolean('print', False)
@@ -407,6 +436,188 @@ class OctoPrintCompat:
                     raise self.server.error("Conflict", 409)
         else:
             raise self.server.error(f"Unsupported Command: {command}")
+
+    async def _get_files(self, web_request: WebRequest) -> Dict[str, Any]:
+        """
+        Get the list of files
+        """
+        recursive = web_request.get_boolean('recursive', True)
+        fmgr: FileManager = self.server.lookup_component('file_manager')
+        file_list = fmgr.get_file_list("gcodes", list_format=True)
+
+        # Build tree structure if recursive is requested
+        # Note: FileManager already returns a list of files with relative paths.
+        # We need to construct the OctoPrint-style tree.
+
+        files_tree: Dict[str, Any] = {}
+        # Pre-populate the root
+        files_tree[''] = {'children': {}, 'files': []}
+
+        for file_info in file_list:
+            path = file_info['path']
+            parts = path.split('/')
+            dirname = "/".join(parts[:-1])
+
+            # Ensure directories exist in tree
+            current_level = files_tree['']
+            if dirname:
+                dirs = dirname.split('/')
+                parent_path = ""
+                for d in dirs:
+                    new_path = f"{parent_path}/{d}" if parent_path else d
+                    if d not in current_level['children']:
+                        current_level['children'][d] = {
+                            'name': d,
+                            'path': new_path,
+                            'children': {},
+                            'files': [],
+                            'size': 0 # Directory size accumulation not strictly required but nice
+                        }
+                    current_level = current_level['children'][d]
+                    parent_path = new_path
+
+            # Format file entry
+            entry = self._format_file_entry(file_info, web_request)
+            current_level['files'].append(entry)
+
+        # Helper to convert tree to list
+        def tree_to_list(node: Dict[str, Any]) -> List[Dict[str, Any]]:
+            result = []
+            # Add subdirectories
+            for dir_name, dir_node in node['children'].items():
+                children = tree_to_list(dir_node)
+                dir_entry = {
+                    "name": dir_name,
+                    "path": dir_node['path'],
+                    "type": "folder",
+                    "typePath": ["folder"],
+                    "children": children,
+                    "size": sum(c.get('size', 0) for c in children) + sum(f.get('size', 0) for f in dir_node['files']),
+                    "date": None, # Could calculate max date
+                    "origin": "local",
+                    "refs": {
+                        "resource": f"{web_request.get_endpoint()}/local/{dir_node['path']}"
+                    }
+                }
+                result.append(dir_entry)
+            # Add files
+            result.extend(node['files'])
+            # sort by name
+            result.sort(key=lambda x: x['name'].lower())
+            return result
+
+        files = tree_to_list(files_tree[''])
+
+        # If not recursive, we should technically flatten or only show root?
+        # OctoPrint API says: "If not specified, defaults to false." which means only root.
+        # But for compatibility, recursive=True is what matters most.
+        # If recursive=False, we should only return top level items and no children for folders?
+        if not recursive:
+            # Re-filter top level only
+            top_level = []
+            for item in files:
+                if item['type'] == 'folder':
+                    item['children'] = []
+                top_level.append(item)
+            files = top_level
+
+        # Calculate free space
+        # FileManager doesn't expose free space easily in get_file_list but check logic
+        free_space = 0
+        try:
+            path = fmgr.get_directory("gcodes")
+            if path:
+                usage = os.statvfs(path)
+                free_space = usage.f_bavail * usage.f_frsize
+        except Exception:
+            pass
+
+        return {
+            "files": files,
+            "free": free_space
+        }
+
+    def _format_file_entry(self, file_info: Dict[str, Any], web_request: WebRequest) -> Dict[str, Any]:
+        path = file_info['path']
+        filename = os.path.basename(path)
+        fmgr: FileManager = self.server.lookup_component('file_manager')
+        metadata = fmgr.get_file_metadata(path)
+
+        # Construct refs
+        # Assuming the request comes from the same host, we can use relative or absolute
+        # OctoPrint usually returns absolute URLs.
+        # web_request doesn't give us the full URL root easily.
+        # We'll use absolute path from root of API.
+
+        host_str = web_request.get_str('host', 'localhost')
+        # Resource URL: /api/files/local/path/to/file
+        resource_url = f"http://{host_str}/api/files/local/{path}"
+        # Download URL: /server/files/gcodes/path/to/file
+        download_url = f"http://{host_str}/server/files/gcodes/{path}"
+
+        entry = {
+            "name": filename,
+            "path": path,
+            "type": "machinecode",
+            "typePath": ["machinecode", "gcode"],
+            "hash": metadata.get('checksum', ""),
+            "size": file_info.get('size', 0),
+            "date": file_info.get('modified', 0),
+            "origin": "local",
+            "refs": {
+                "resource": resource_url,
+                "download": download_url
+            },
+            "gcodeAnalysis": {
+                "estimatedPrintTime": metadata.get('estimated_time', None),
+                "filament": {
+                    "length": metadata.get('filament_total', None),
+                    "volume": None # Not always available in Moonraker metadata
+                }
+            },
+            "print": {
+                "failure": 0,
+                "success": 0,
+                "last": {
+                    "date": None,
+                    "success": False
+                }
+            }
+        }
+
+        return entry
+
+    async def _get_file_details(self, web_request: WebRequest) -> Dict[str, Any]:
+        """
+        Get details for a specific file
+        """
+        rel_path = web_request.get_str('relative_path')
+        fmgr: FileManager = self.server.lookup_component('file_manager')
+
+        # check if it exists
+        if not fmgr.check_file_exists("gcodes", rel_path):
+             raise self.server.error("File not found", 404)
+
+        # Get info
+        finfo = fmgr.get_path_info(pathlib.Path(fmgr.get_directory("gcodes")).joinpath(rel_path), "gcodes")
+        finfo['path'] = rel_path
+
+        return self._format_file_entry(finfo, web_request)
+
+    async def _delete_file(self, web_request: WebRequest) -> None:
+        """
+        Delete a file
+        """
+        rel_path = web_request.get_str('relative_path')
+        fmgr: FileManager = self.server.lookup_component('file_manager')
+
+        try:
+            await fmgr.delete_file(f"gcodes/{rel_path}")
+        except self.server.error as e:
+            # Map Moonraker errors to OctoPrint expectations if needed
+            if e.status_code == 404:
+                raise self.server.error("File not found", 404)
+            raise e
 
 
 def load_component(config: ConfigHelper) -> OctoPrintCompat:
