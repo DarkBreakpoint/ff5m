@@ -12,7 +12,7 @@ import sys
 
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Dict, Self, Iterable, Tuple, Set, Callable, Any
 
@@ -430,6 +430,7 @@ class RestoreState:
     class SectionState:
         name: str
         data: Dict[str, str] | None = None
+        processed_params: Set[str] = field(default_factory=set)
 
     cfg: Configuration
 
@@ -617,19 +618,27 @@ def restore(file_path: str, saved_data: SavedData, cfg: Configuration, dry=False
                 print(f"Removed {state.current_section.name} {kwargs['key']}")
 
             # Process saved sections/parameters
-            elif token == CfgToken.PARAMETER and state.has_section_data(prop := kwargs["key"]):
-                actual_value = kwargs["value"]
-                saved_value = state.pop_saved_value(prop)
+            elif token == CfgToken.PARAMETER and state.is_saving(param_name=kwargs["key"]):
+                prop = kwargs["key"]
 
-                # TODO: add check for parameter duplicates after that
-
-                if actual_value != saved_value:
+                if prop in state.current_section.processed_params:
                     state.is_changed = True
                     should_write_src_line = False
-                    out_f.write(f"{prop}: {saved_value}\n")
-                    print(f"Restored {state.current_section.name} {prop}: {actual_value} <-- {saved_value}")
-                elif VERBOSE:
-                    print(f"Not Changed {state.current_section.name} {prop}: {actual_value}")
+                    print(f"Removed Duplicate {state.current_section.name} {prop}")
+
+                elif state.has_section_data(prop):
+                    state.current_section.processed_params.add(prop)
+
+                    actual_value = kwargs["value"]
+                    saved_value = state.pop_saved_value(prop)
+
+                    if actual_value != saved_value:
+                        state.is_changed = True
+                        should_write_src_line = False
+                        out_f.write(f"{prop}: {saved_value}\n")
+                        print(f"Restored {state.current_section.name} {prop}: {actual_value} <-- {saved_value}")
+                    elif VERBOSE:
+                        print(f"Not Changed {state.current_section.name} {prop}: {actual_value}")
 
             elif token == CfgToken.INCLUDE:
                 path = kwargs["path"]
@@ -758,17 +767,24 @@ def has_changes(file_path: str, saved_data: SavedData, cfg: Configuration, loggi
             logging(f"To Remove {state.current_section.name} {kwargs['key']}")
 
         # Process saved sections/parameters
-        elif token == CfgToken.PARAMETER and state.has_section_data(prop := kwargs["key"]):
-            actual_value = kwargs["value"]
-            saved_value = state.pop_saved_value(prop)
+        elif token == CfgToken.PARAMETER and state.is_saving(param_name=kwargs["key"]):
+            prop = kwargs["key"]
 
-            # TODO: add check for parameter duplicates after that
-
-            if actual_value != saved_value:
+            if prop in state.current_section.processed_params:
                 state.is_changed = True
-                logging(f"To Restore {state.current_section.name} {prop}: {actual_value} <-- {saved_value}")
-            elif VERBOSE:
-                logging(f"Not Changed {state.current_section.name} {prop}: {actual_value}")
+                logging(f"To Remove {state.current_section.name} {prop} (duplicate)")
+
+            elif state.has_section_data(prop):
+                state.current_section.processed_params.add(prop)
+
+                actual_value = kwargs["value"]
+                saved_value = state.pop_saved_value(prop)
+
+                if actual_value != saved_value:
+                    state.is_changed = True
+                    logging(f"To Restore {state.current_section.name} {prop}: {actual_value} <-- {saved_value}")
+                elif VERBOSE:
+                    logging(f"Not Changed {state.current_section.name} {prop}: {actual_value}")
 
         elif token == CfgToken.INCLUDE and (a := cfg.include_action(kwargs["path"])) is not None:
             path = kwargs["path"]
