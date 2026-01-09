@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .klippy_apis import KlippyAPI as APIComp
     from .file_manager.file_manager import FileManager
     from .job_queue import JobQueue
+    from .machine import Machine
 
 OCTO_VERSION = '1.5.0'
 
@@ -125,7 +126,20 @@ class OctoPrintCompat:
         )
 
         # System
-        # TODO: shutdown/reboot/restart operations
+        self.server.register_endpoint(
+            '/api/system/commands', RequestType.GET, self._get_system_commands,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/system/commands/(?P<source>.+)/(?P<action>.+)',
+            RequestType.POST, self._post_system_command,
+            transports=TransportType.HTTP, wrap_result=False
+        )
+        self.server.register_endpoint(
+            '/api/system/commands/(?P<source>.+)', RequestType.GET,
+            self._get_system_commands_by_source,
+            transports=TransportType.HTTP, wrap_result=False
+        )
 
     async def _init(self) -> None:
         self.heaters = {}
@@ -407,6 +421,67 @@ class OctoPrintCompat:
                     raise self.server.error("Conflict", 409)
         else:
             raise self.server.error(f"Unsupported Command: {command}")
+
+    def _get_core_commands(self) -> List[Dict[str, str]]:
+        return [
+            {
+                "action": "shutdown",
+                "name": "Shutdown",
+                "confirm": "You are about to shutdown the system.",
+                "source": "core",
+                "resource": "/api/system/commands/core/shutdown"
+            },
+            {
+                "action": "reboot",
+                "name": "Reboot",
+                "confirm": "You are about to reboot the system.",
+                "source": "core",
+                "resource": "/api/system/commands/core/reboot"
+            },
+            {
+                "action": "restart",
+                "name": "Restart Moonraker",
+                "confirm": "You are about to restart Moonraker.",
+                "source": "core",
+                "resource": "/api/system/commands/core/restart"
+            }
+        ]
+
+    async def _get_system_commands(self,
+                                   web_request: WebRequest
+                                   ) -> Dict[str, Any]:
+        return {
+            "core": self._get_core_commands(),
+            "custom": []
+        }
+
+    async def _get_system_commands_by_source(self,
+                                             web_request: WebRequest
+                                             ) -> List[Dict[str, Any]]:
+        source = web_request.get_str('source')
+        if source == "core":
+            return self._get_core_commands()
+        return []
+
+    async def _post_system_command(self,
+                                   web_request: WebRequest
+                                   ) -> None:
+        source = web_request.get_str('source')
+        action = web_request.get_str('action')
+        machine: Machine = self.server.lookup_component("machine")
+
+        if source == "core":
+            if action == "shutdown":
+                await machine.get_system_provider().shutdown()
+            elif action == "reboot":
+                await machine.get_system_provider().reboot()
+            elif action == "restart":
+                machine.restart_moonraker_service()
+            else:
+                raise self.server.error(
+                    f"Unknown command {action} for source {source}", 404)
+        else:
+            raise self.server.error(f"Unknown source {source}", 404)
 
 
 def load_component(config: ConfigHelper) -> OctoPrintCompat:
