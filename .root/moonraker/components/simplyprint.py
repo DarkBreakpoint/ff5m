@@ -1305,10 +1305,6 @@ class LayerDetect:
         self._check_next = False
 
 
-# TODO: We need to get the URL/Port from settings in the future.
-# Ideally we will always fetch from the localhost rather than
-# go through the reverse proxy
-FALLBACK_URL = "http://127.0.0.1:8080/?action=snapshot"
 SP_SNAPSHOT_URL = "https://api.simplyprint.io/jobs/ReceiveSnapshot"
 
 class WebcamStream:
@@ -1319,7 +1315,7 @@ class WebcamStream:
         self.eventloop = self.server.get_event_loop()
         self.simplyprint = simplyprint
         self.webcam_name = config.get("webcam_name", "")
-        self.url = FALLBACK_URL
+        self.url = config.get("snapshot_url", "http://127.0.0.1:8080/?action=snapshot")
         self.client: HttpClient = self.server.lookup_component("http_client")
         self.cam: Optional[WebCam] = None
         self._connected = False
