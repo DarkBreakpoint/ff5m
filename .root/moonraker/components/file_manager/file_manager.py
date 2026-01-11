@@ -779,8 +779,12 @@ class FileManager:
         self, path: StrOrPath, root: str, raise_error: bool = True
     ) -> Dict[str, Any]:
         if isinstance(path, str):
+            # Optimization: os.path.realpath is significantly faster than
+            # pathlib.resolve()
+            real_path = pathlib.Path(os.path.realpath(path))
             path = pathlib.Path(path)
-        real_path = path.resolve()
+        else:
+            real_path = path.resolve()
         try:
             fstat = path.stat()
         except Exception:
